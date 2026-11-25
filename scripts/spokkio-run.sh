@@ -16,6 +16,8 @@ source "$ROOT_DIR/scripts/spokkio-common.sh"
 API_PID=""
 WEB_PID=""
 NGROK_PID=""
+NGROK_DOMAIN=""
+NGROK_ALERTED=0
 CLEANED_UP=0
 
 cleanup() {
@@ -158,29 +160,94 @@ build() {
 # consegne, letture e risposte. Se ngrok manca o fallisce Spokkio parte lo
 # stesso: si perdono solo gli eventi del webhook.
 start_ngrok() {
-  local env_file="$ROOT_DIR/apps/api/.env" url domain
+  local env_file="$ROOT_DIR/apps/api/.env" url
   url="$(grep -E '^[[:space:]]*PUBLIC_BASE_URL[[:space:]]*=' "$env_file" 2>/dev/null | tail -1 | sed -E 's/^[^=]*=//; s/^[[:space:]"]*//; s/[[:space:]"\/]*$//')"
-  domain="${url#https://}"
-  [[ "$domain" == *ngrok* ]] || return 0
+  NGROK_DOMAIN="${url#https://}"
+  if [[ "$NGROK_DOMAIN" != *ngrok* ]]; then NGROK_DOMAIN=""; return 0; fi
   if ! command -v ngrok >/dev/null 2>&1; then
     log "ngrok non installato: il webhook non riceverà eventi (brew install ngrok)."
+    alert "ngrok non è installato: letture e risposte non arriveranno. Installalo dal Terminale con: brew install ngrok"
+    NGROK_DOMAIN=""
     return 0
   fi
-  if curl -s --max-time 2 http://127.0.0.1:4040/api/tunnels | grep -q "$domain"; then
-    log "ngrok già attivo su $domain."
+  if ngrok_tunnel_active; then
+    log "ngrok già attivo su $NGROK_DOMAIN."
     return 0
   fi
-  log "Avvio ngrok su $domain"
-  ngrok http --url="$domain" 3001 --log=stdout >>"$LOG_FILE" 2>&1 &
+
+  # Il piano gratuito di ngrok permette una sola sessione alla volta: un ngrok
+  # rimasto aperto (avvio precedente, script di controllo, Terminale) fa
+  # fallire quello nuovo con ERR_NGROK_108.
+  local stale
+  stale="$(pgrep -x ngrok 2>/dev/null | tr '\n' ' ')"
+  if [[ -n "${stale// /}" ]]; then
+    log "Chiudo un ngrok rimasto aperto (PID $stale) per poter avviare quello di Spokkio."
+    kill $stale 2>/dev/null
+    sleep 2
+  fi
+
+  log "Avvio ngrok su $NGROK_DOMAIN ($(ngrok version 2>/dev/null))"
+  local log_start
+  log_start="$(wc -l < "$LOG_FILE" | tr -d ' ')"
+  ngrok http --url="$NGROK_DOMAIN" 3001 --log=stdout >>"$LOG_FILE" 2>&1 &
   NGROK_PID=$!
+
+  # Subito dopo l'accensione del Mac la rete può metterci un po': fino a 30 s.
   local _
-  for _ in $(seq 1 10); do
-    curl -s --max-time 2 http://127.0.0.1:4040/api/tunnels | grep -q "$domain" && return 0
+  for _ in $(seq 1 30); do
+    ngrok_tunnel_active && { log "ngrok attivo su $NGROK_DOMAIN."; return 0; }
     kill -0 "$NGROK_PID" 2>/dev/null || break
     sleep 1
   done
-  log "ATTENZIONE: ngrok non è partito, il webhook non riceverà eventi (dettagli sopra)."
-  alert "ngrok non è partito: Spokkio funziona, ma letture e risposte non arriveranno. Dettagli in ~/Library/Logs/Spokkio/spokkio.log"
+
+  if kill -0 "$NGROK_PID" 2>/dev/null; then
+    # Ancora in avvio (rete lenta): il controllo periodico lo terrà d'occhio.
+    log "ngrok non ancora collegato dopo 30 secondi: continuo a controllare."
+    return 0
+  fi
+  ngrok_failed "$log_start"
+}
+
+ngrok_tunnel_active() {
+  curl -s --max-time 2 http://127.0.0.1:4040/api/tunnels | grep -q "$NGROK_DOMAIN"
+}
+
+# Legge dal log l'errore scritto da ngrok e lo traduce in cosa fare.
+ngrok_failed() {
+  local log_start="$1" output code advice
+  output="$(tail -n +"$((log_start + 1))" "$LOG_FILE" 2>/dev/null)"
+  code="$(echo "$output" | grep -Eo 'ERR_NGROK_[0-9]+' | tail -1)"
+  case "$code" in
+    ERR_NGROK_105|ERR_NGROK_107)
+      advice="il codice di accesso (authtoken) di ngrok non è valido, forse perché l'hai rigenerato. Dal Terminale: ngrok config add-authtoken IL-TUO-TOKEN (lo trovi su dashboard.ngrok.com)." ;;
+    ERR_NGROK_108)
+      advice="c'è già un altro ngrok collegato al tuo account (su un altro computer o in un Terminale). Chiudilo e riapri Spokkio." ;;
+    ERR_NGROK_120|ERR_NGROK_121)
+      advice="la versione di ngrok è troppo vecchia. Dal Terminale: brew upgrade ngrok (oppure: ngrok update), poi riapri Spokkio." ;;
+    ERR_NGROK_334)
+      advice="il dominio $NGROK_DOMAIN risulta già in uso da un'altra sessione ngrok. Chiudi gli altri ngrok aperti oppure aspetta un paio di minuti e riapri Spokkio." ;;
+    ERR_NGROK_313|ERR_NGROK_320|ERR_NGROK_15002)
+      advice="il dominio $NGROK_DOMAIN non risulta del tuo account ngrok. Controlla il dominio su dashboard.ngrok.com e PUBLIC_BASE_URL in apps/api/.env." ;;
+    *)
+      advice="$(echo "$output" | grep -iE 'err|fail|error' | tail -1 | cut -c1-200)"
+      [[ -z "$advice" ]] && advice="causa non indicata da ngrok (controlla la connessione a internet)." ;;
+  esac
+  log "ATTENZIONE: ngrok non è partito ${code:+($code)}: $advice"
+  if [[ "$NGROK_ALERTED" != 1 ]]; then
+    NGROK_ALERTED=1
+    # In background: l'avviso non deve bloccare l'avvio di Spokkio.
+    alert "ngrok non è partito${code:+ ($code)}: $advice Spokkio funziona, ma letture e risposte non arriveranno finché ngrok non è attivo." &
+  fi
+}
+
+# Chiamata dal ciclo principale: se ngrok si è chiuso (rete persa, Mac in
+# stop) lo riavvia, senza ripetere l'avviso a ogni tentativo.
+check_ngrok() {
+  [[ -n "$NGROK_DOMAIN" ]] || return 0
+  ngrok_tunnel_active && return 0
+  if [[ -n "$NGROK_PID" ]] && kill -0 "$NGROK_PID" 2>/dev/null; then return 0; fi
+  log "ngrok non è attivo: provo a riavviarlo."
+  start_ngrok
 }
 
 wait_for() {
@@ -236,8 +303,12 @@ main() {
   # Resta attivo finché API e interfaccia girano entrambe. Se una delle due si
   # ferma da sola lo segnaliamo e chiudiamo tutto, invece di lasciare un'app
   # aperta a metà. (Niente "wait -n": la bash di macOS è la 3.2.)
+  local tick=0
   while kill -0 "$API_PID" 2>/dev/null && kill -0 "$WEB_PID" 2>/dev/null; do
     sleep 2
+    tick=$((tick + 1))
+    # Ogni minuto circa controlla che ngrok sia ancora collegato.
+    if (( tick % 30 == 0 )); then check_ngrok; fi
   done
   log "ERRORE: l'API o l'interfaccia si sono fermate inaspettatamente."
   alert "Spokkio si è fermato inaspettatamente. Dettagli in ~/Library/Logs/Spokkio/spokkio.log"
