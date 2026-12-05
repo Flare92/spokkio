@@ -92,17 +92,53 @@ auto_update() {
 start_postgres() {
   if ! pg_isready -q 2>/dev/null; then
     log "Avvio PostgreSQL..."
+    remove_stale_postgres_lock
     brew services start postgresql@16 >>"$LOG_FILE" 2>&1
-    for _ in $(seq 1 20); do
-      pg_isready -q 2>/dev/null && break
-      sleep 1
-    done
+    wait_for_postgres 20 || {
+      # Un servizio rimasto "started" ma morto non riparte con start.
+      log "PostgreSQL non risponde: provo a riavviarlo."
+      remove_stale_postgres_lock
+      brew services restart postgresql@16 >>"$LOG_FILE" 2>&1
+      wait_for_postgres 20
+    }
   fi
   if ! pg_isready -q 2>/dev/null; then
-    log "ERRORE: PostgreSQL non risponde. Controlla $LOG_FILE"
-    alert "PostgreSQL non si è avviato. Controlla il log in ~/Library/Logs/Spokkio/spokkio.log"
+    local pg_log
+    pg_log="$(brew --prefix 2>/dev/null)/var/log/postgresql@16.log"
+    log "ERRORE: PostgreSQL non risponde. Ultime righe del suo log ($pg_log):"
+    tail -15 "$pg_log" 2>/dev/null | tee -a "$LOG_FILE"
+    if df -k "$HOME" 2>/dev/null | awk 'NR==2 { exit ($4 < 1048576) ? 0 : 1 }'; then
+      log "Il disco è quasi pieno (meno di 1 GB libero): libera spazio e riapri Spokkio."
+    fi
+    alert "Il database di Spokkio (PostgreSQL) non si è avviato. I dati non sono persi. Dettagli in ~/Library/Logs/Spokkio/spokkio.log"
     return 1
   fi
+}
+
+wait_for_postgres() {
+  local _
+  for _ in $(seq 1 "$1"); do
+    pg_isready -q 2>/dev/null && return 0
+    sleep 1
+  done
+  return 1
+}
+
+# Dopo uno spegnimento brusco (batteria scarica, riavvio forzato) Postgres
+# lascia postmaster.pid e poi si rifiuta di partire credendo di essere già
+# in esecuzione. Il file si toglie solo se il processo indicato non è
+# davvero un Postgres vivo: i dati non vengono toccati.
+remove_stale_postgres_lock() {
+  local data_dir pid_file pid
+  data_dir="$(brew --prefix 2>/dev/null)/var/postgresql@16"
+  pid_file="$data_dir/postmaster.pid"
+  [[ -f "$pid_file" ]] || return 0
+  pid="$(head -1 "$pid_file" 2>/dev/null)"
+  if [[ -n "$pid" ]] && ps -p "$pid" -o comm= 2>/dev/null | grep -q postgres; then
+    return 0
+  fi
+  log "Rimuovo il blocco rimasto da uno spegnimento brusco ($pid_file)."
+  rm -f "$pid_file"
 }
 
 # Un dump al giorno, prima di qualunque modifica allo schema (il passo dopo
